@@ -10,6 +10,19 @@ The DigitalOcean deployment assets live under [`deploy/digitalocean/`](deploy/di
 
 The new droplet workflow is intentionally conservative by default. Manual droplet deploys work once you add the droplet secrets, and automatic deploys on push only start after you set the repository variable `DO_DEPLOY_ENABLED=true`.
 
+## Santa Barbara RASS
+
+If NOAA's [hourly download directory](https://downloads.psl.noaa.gov/psd2/data/realtime/Radar449/WwTemp/sba/)
+has no usable recent profile, the refresh reads the [NOAA viewer](https://psl.noaa.gov/data/obs/datadisplay/ViewDataType.php?DataTypeID=58&SiteID=sba&DataSourceID=%25)
+for the same SBA 449 MHz temperature data. The viewer groups profiles by UTC
+day. The refresh also checks yesterday when the six-hour window spans midnight
+and today has no usable profile. It caches only the selected observation.
+
+Check the latest snapshot in `station_history.json` for `rass.source`
+(`live` for the directory, `noaa-viewer` for the viewer, or a cache/history
+source) and `rass.ob_time_utc`. The chart hides profiles older than six hours
+even when the site itself is publishing successfully.
+
 ## Station feeds
 
 MADIS is the primary feed for all seven stations. If it has no usable recent

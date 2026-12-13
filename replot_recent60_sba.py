@@ -7,6 +7,7 @@ import re
 import time
 import urllib.parse
 import urllib.request
+from urllib.error import HTTPError
 import xml.etree.ElementTree as ET
 from html import escape as html_escape
 from html.parser import HTMLParser
@@ -34,6 +35,7 @@ STATION_DISPLAY_IDS = {
 }
 
 RASS_BASE = "https://downloads.psl.noaa.gov/psd2/data/realtime/Radar449/WwTemp/sba/"
+RASS_VIEWER = "https://psl.noaa.gov/data/obs/datadisplay/GetData.php?SiteID=sba&DataTypeID=58&Date="
 MADIS_BASE = "https://madis-data.ncep.noaa.gov/madisPublic/cgi-bin/madisXmlPublicDir"
 CWOP_XML_BASE = "https://www.findu.com/cgi-bin/wxxml.cgi"
 MESOWEST_BASE = "https://mesowest.utah.edu/cgi-bin/droman/meso_table_mesodyn.cgi"
@@ -135,6 +137,8 @@ def fetch_text_with_retry(url: str, timeout: int, retries: int, delay_sec: float
         try:
             return fetch_text(url, timeout=timeout)
         except Exception as exc:
+            if isinstance(exc, HTTPError) and exc.code == 404 and url.startswith(RASS_BASE):
+                raise
             last_exc = exc
             if attempt < retries:
                 time.sleep(delay_sec * attempt)
@@ -228,7 +232,7 @@ def parse_rass(raw: str) -> Tuple[Optional[str], List[Tuple[int, float]]]:
             temp_c = float(parts[1])
         except ValueError:
             continue
-        if temp_c >= 999999:
+        if not (0 <= alt_m <= 20000 and -100 <= temp_c <= 70):
             continue
         points.append((alt_m, temp_c))
 
@@ -261,8 +265,46 @@ def parse_rass(raw: str) -> Tuple[Optional[str], List[Tuple[int, float]]]:
     return obs_time_utc, out
 
 
-def load_rass_with_fallback() -> Tuple[str, Optional[str], List[Tuple[int, float]], str]:
+def viewer_rass_profile(page: str, day: str, now_utc: datetime) -> Tuple[str, str, List[Tuple[int, float]]]:
+    # NOAA serves a UTC day's hourly .01t records in one preformatted block.
+    block = re.search(r"<pre\b[^>]*>(.*?)</pre>", page, re.I | re.S)
+    if not block:
+        raise ValueError("missing RASS viewer data block")
+    best = None
+    for record in block.group(1).split("$")[:-1]:
+        raw = record.strip() + "\n$\n"
+        if not re.match(r"^SBA\s+RASS\s+rev\b", raw):
+            continue
+        try:
+            stamp, points = parse_rass(raw)
+        except (RuntimeError, ValueError):
+            continue
+        if not stamp or stamp[:10] != day or not rass_is_available(stamp, now_utc):
+            continue
+        if best is None or stamp > best[1]:
+            best = raw, stamp, points
+    if best is None:
+        raise ValueError("no complete recent SBA RASS profile")
+    return best
+
+
+def load_rass_with_fallback(now_utc: Optional[datetime] = None) -> Tuple[str, Optional[str], List[Tuple[int, float]], str]:
+    now_utc = now_utc or datetime.now(timezone.utc)
     errors: List[str] = []
+    cached = None
+    if RASS_TEXT_PATH.exists():
+        try:
+            stamp, points = parse_rass(RASS_TEXT_PATH.read_text())
+            cached = RASS_TEXT_PATH.name, stamp, points, "cached"
+        except Exception as exc:
+            errors.append(f"{RASS_TEXT_PATH.name}: {exc}")
+
+    def use_live(filename, raw, stamp, points, source):
+        if cached and rass_is_available(cached[1], now_utc) and cached[1] > stamp:
+            return cached
+        RASS_TEXT_PATH.write_text(raw)
+        return filename, stamp, points, source
+
     try:
         year, doy, candidates = latest_rass_candidates()
         for filename in candidates:
@@ -270,20 +312,30 @@ def load_rass_with_fallback() -> Tuple[str, Optional[str], List[Tuple[int, float
             try:
                 raw_rass = fetch_text_with_retry(rass_url, timeout=25, retries=RASS_FILE_RETRIES, delay_sec=FETCH_RETRY_DELAY_SEC)
                 rass_time_utc, rass_points = parse_rass(raw_rass)
-                RASS_TEXT_PATH.write_text(raw_rass)
-                return filename, rass_time_utc, rass_points, "live"
+                if not rass_is_available(rass_time_utc, now_utc):
+                    raise ValueError(f"outdated or invalid observation {rass_time_utc}")
+                return use_live(filename, raw_rass, rass_time_utc, rass_points, "live")
             except Exception as exc:
                 errors.append(f"{filename}: {exc}")
     except Exception as exc:
         errors.append(f"directory-listing: {exc}")
 
-    if RASS_TEXT_PATH.exists():
+    # Shortly after UTC midnight the last usable profile can be on yesterday's page.
+    days = [now_utc.date()]
+    oldest_day = (now_utc - RASS_MAX_AGE).date()
+    if oldest_day != days[0]:
+        days.append(oldest_day)
+    for day in days:
         try:
-            raw_cached = RASS_TEXT_PATH.read_text()
-            rass_time_utc, rass_points = parse_rass(raw_cached)
-            return RASS_TEXT_PATH.name, rass_time_utc, rass_points, "cached"
+            page = fetch_feed_text(RASS_VIEWER + day.isoformat())
+            raw, stamp, points = viewer_rass_profile(page, day.isoformat(), now_utc)
+            return use_live(f"sba-{stamp}.01t", raw, stamp, points, "noaa-viewer")
         except Exception as exc:
-            errors.append(f"{RASS_TEXT_PATH.name}: {exc}")
+            errors.append(f"viewer {day}: {exc}")
+
+    logging.warning("RASS live feeds unavailable: %s", " | ".join(errors))
+    if cached:
+        return cached
 
     try:
         fallback_name, fallback_time, fallback_points, fallback_source = load_rass_from_history_fallback()
@@ -1899,7 +1951,7 @@ def main() -> None:
     stations_recent = [r for r in stations if r.get("recent") and r.get("temp_c") is not None and r.get("elev_m") is not None]
 
     rass_label = utc_iso_to_local_hhmm(rass_time_utc) or "missing"
-    if rass_source != "live" and rass_label != "missing":
+    if rass_source not in ("live", "noaa-viewer") and rass_label != "missing":
         rass_label = f"{rass_label} fallback"
     if not rass_available:
         rass_label = "UNAVAILABLE"
