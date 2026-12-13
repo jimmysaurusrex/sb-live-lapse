@@ -58,16 +58,11 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-state = {}
-state_path = Path("station_state.json")
-if state_path.exists():
-    try:
-        state = json.loads(state_path.read_text())
-    except Exception:
-        state = {}
-
+state = json.loads(Path("station_state.json").read_text())
+feeds = state["feeds"]
 payload = {
-    "healthy": True,
+    "healthy": not feeds["problems"],
+    "feeds": feeds,
     "generated_at": state.get("generated_at"),
     "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "source": "digitalocean-droplet",

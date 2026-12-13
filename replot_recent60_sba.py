@@ -7,6 +7,7 @@ import re
 import time
 import urllib.parse
 import urllib.request
+from http.client import HTTPException
 from urllib.error import HTTPError
 import xml.etree.ElementTree as ET
 from html import escape as html_escape
@@ -39,6 +40,7 @@ RASS_VIEWER = "https://psl.noaa.gov/data/obs/datadisplay/GetData.php?SiteID=sba&
 MADIS_BASE = "https://madis-data.ncep.noaa.gov/madisPublic/cgi-bin/madisXmlPublicDir"
 CWOP_XML_BASE = "https://www.findu.com/cgi-bin/wxxml.cgi"
 MESOWEST_BASE = "https://mesowest.utah.edu/cgi-bin/droman/meso_table_mesodyn.cgi"
+NWS_BASE = "https://api.weather.gov/stations/"
 # Station elevations retained when MADIS is empty. MesoWest observation
 # tables omit elevation; 783SE is listed at 3811 ft (see README).
 MESOWEST_ELEV_M = {
@@ -78,10 +80,11 @@ LAST_GOOD_GRACE_MIN = 90.0
 DEFAULT_DEPLOYED_STATE_URL = "https://jimmysaurusrex.github.io/sb-live-lapse/station_state.json"
 DEFAULT_DEPLOYED_HISTORY_URL = "https://jimmysaurusrex.github.io/sb-live-lapse/station_history.json"
 HISTORY_RETENTION_HOURS = 48
-RASS_LIST_RETRIES = 3
-RASS_FILE_RETRIES = 2
 RASS_CANDIDATE_COUNT = 5
-FETCH_RETRY_DELAY_SEC = 1.5
+RASS_PROBE_AGE = timedelta(minutes=90)
+RASS_TIMEOUT = 8
+RASS_CATALOG = ("https://www.psl.noaa.gov/data/obs/datadisplay/RealtimeNetwork.php?"
+                "CategoryID=%25&DataSourceID=%25&DataTypeID=%25&SiteID=sba&DataStateID=%25&Status=%25")
 DEPLOYED_FETCH_TIMEOUT_SEC = 18
 DEPLOYED_FETCH_RETRIES = 4
 DEPLOYED_FETCH_DELAY_SEC = 2.0
@@ -137,38 +140,12 @@ def fetch_text_with_retry(url: str, timeout: int, retries: int, delay_sec: float
         try:
             return fetch_text(url, timeout=timeout)
         except Exception as exc:
-            if isinstance(exc, HTTPError) and exc.code == 404 and url.startswith(RASS_BASE):
-                raise
             last_exc = exc
             if attempt < retries:
                 time.sleep(delay_sec * attempt)
     if last_exc is None:
         raise RuntimeError("Fetch failed without exception: %s" % url)
     raise last_exc
-
-
-def latest_rass_candidates(max_files: int = RASS_CANDIDATE_COUNT) -> Tuple[str, str, List[str]]:
-    root_html = fetch_text_with_retry(RASS_BASE, timeout=25, retries=RASS_LIST_RETRIES, delay_sec=FETCH_RETRY_DELAY_SEC)
-    years = sorted({int(v) for v in re.findall(r'href="(20\d{2})/"', root_html)}, reverse=True)
-    if not years:
-        raise RuntimeError("No RASS year directories found")
-
-    for year in years:
-        year_url = f"{RASS_BASE}{year}/"
-        year_html = fetch_text_with_retry(year_url, timeout=25, retries=RASS_LIST_RETRIES, delay_sec=FETCH_RETRY_DELAY_SEC)
-        doys = sorted({int(v) for v in re.findall(r'href="(\d{3})/"', year_html)}, reverse=True)
-        if not doys:
-            continue
-
-        for doy in doys:
-            day_url = f"{year_url}{doy:03d}/"
-            day_html = fetch_text_with_retry(day_url, timeout=25, retries=RASS_LIST_RETRIES, delay_sec=FETCH_RETRY_DELAY_SEC)
-            files = re.findall(r'href="(sba\d{5}\.\d{2}t)"', day_html)
-            if files:
-                files_desc = sorted(set(files), reverse=True)
-                return str(year), f"{doy:03d}", files_desc[:max_files]
-
-    raise RuntimeError("No RASS files found in available day directories")
 
 
 def filter_implausible_lowest_rass_gate(
@@ -201,20 +178,22 @@ def filter_implausible_lowest_rass_gate(
 
 
 def parse_rass(raw: str) -> Tuple[Optional[str], List[Tuple[int, float]]]:
+    if (not re.match(r"^\s*SBA\s+RASS\s+rev\b", raw) or not raw.rstrip().endswith("$")
+            or raw.count("$") != 1 or len(re.findall(r"(?m)^\s*RASS\s+rev\b", raw)) != 1):
+        raise ValueError("expected one complete SBA RASS report")
     lines = raw.splitlines()
 
     obs_time_utc = None
     for line in lines[:12]:
         parts = line.split()
-        if len(parts) >= 6 and all(p.replace(".", "", 1).isdigit() for p in parts[:6]):
+        if len(parts) >= 6 and all(re.fullmatch(r"[0-9]{1,2}", p) for p in parts[:6]):
             yy, mm, dd, hh, mi, ss = parts[:6]
-            if len(yy) <= 2:
-                obs_time_utc = f"20{yy}-{mm.zfill(2)}-{dd.zfill(2)}T{hh.zfill(2)}:{mi.zfill(2)}:{ss.zfill(2)}"
-                break
+            obs_time_utc = f"20{yy.zfill(2)}-{mm.zfill(2)}-{dd.zfill(2)}T{hh.zfill(2)}:{mi.zfill(2)}:{ss.zfill(2)}"
+            break
 
     start_idx = None
     for i, line in enumerate(lines):
-        if line.strip().startswith("HT"):
+        if line.split()[:2] == ["HT", "T"]:
             start_idx = i + 1
             break
     if start_idx is None:
@@ -273,8 +252,6 @@ def viewer_rass_profile(page: str, day: str, now_utc: datetime) -> Tuple[str, st
     best = None
     for record in block.group(1).split("$")[:-1]:
         raw = record.strip() + "\n$\n"
-        if not re.match(r"^SBA\s+RASS\s+rev\b", raw):
-            continue
         try:
             stamp, points = parse_rass(raw)
         except (RuntimeError, ValueError):
@@ -288,63 +265,118 @@ def viewer_rass_profile(page: str, day: str, now_utc: datetime) -> Tuple[str, st
     return best
 
 
-def load_rass_with_fallback(now_utc: Optional[datetime] = None) -> Tuple[str, Optional[str], List[Tuple[int, float]], str]:
-    now_utc = now_utc or datetime.now(timezone.utc)
-    errors: List[str] = []
-    cached = None
-    if RASS_TEXT_PATH.exists():
+def rass_failure(exc: Exception) -> str:
+    if isinstance(exc, HTTPError):
+        return f"http-{exc.code}"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, (OSError, HTTPException)):
+        return "connection-error"
+    return "no-valid-profile"
+
+
+def directory_profile(day, now_utc: datetime):
+    # Only the one or two UTC days in the freshness window can be useful.
+    base = f"{RASS_BASE}{day:%Y/%j}/"
+    listing = fetch_feed_text(base, timeout=RASS_TIMEOUT)
+    files = set(re.findall(r'href="(sba\d{5}\.\d{2}t)"', listing))
+    for filename in sorted(files, reverse=True)[:RASS_CANDIDATE_COUNT]:
         try:
-            stamp, points = parse_rass(RASS_TEXT_PATH.read_text())
-            cached = RASS_TEXT_PATH.name, stamp, points, "cached"
-        except Exception as exc:
-            errors.append(f"{RASS_TEXT_PATH.name}: {exc}")
+            raw = fetch_feed_text(base + filename, timeout=RASS_TIMEOUT)
+            stamp, points = parse_rass(raw)
+        except (ValueError, RuntimeError, HTTPError):
+            continue
+        if stamp and stamp[:10] == day.isoformat() and rass_is_available(stamp, now_utc):
+            return filename, raw, stamp, points
+    raise ValueError("no recent SBA download")
 
-    def use_live(filename, raw, stamp, points, source):
-        if cached and rass_is_available(cached[1], now_utc) and cached[1] > stamp:
-            return cached
-        RASS_TEXT_PATH.write_text(raw)
-        return filename, stamp, points, source
 
+def rass_sources(checks: Dict):
+    yield "live", None
+    yield "noaa-viewer", RASS_VIEWER
+    # Queried lazily only if both standard routes are missing or lagging.
+    # Never use a URL supplied by the catalog. Accept only an exact product
+    # match and a numeric identifier, on the two known NOAA viewer hosts.
+    mirror = RASS_VIEWER.replace("://psl.", "://www.psl.")
     try:
-        year, doy, candidates = latest_rass_candidates()
-        for filename in candidates:
-            rass_url = f"{RASS_BASE}{year}/{doy}/{filename}"
-            try:
-                raw_rass = fetch_text_with_retry(rass_url, timeout=25, retries=RASS_FILE_RETRIES, delay_sec=FETCH_RETRY_DELAY_SEC)
-                rass_time_utc, rass_points = parse_rass(raw_rass)
-                if not rass_is_available(rass_time_utc, now_utc):
-                    raise ValueError(f"outdated or invalid observation {rass_time_utc}")
-                return use_live(filename, raw_rass, rass_time_utc, rass_points, "live")
-            except Exception as exc:
-                errors.append(f"{filename}: {exc}")
-    except Exception as exc:
-        errors.append(f"directory-listing: {exc}")
+        catalog = parse_feed_xml(fetch_feed_text(RASS_CATALOG, timeout=RASS_TIMEOUT))
+        product = next((item.get("typeID") for item in catalog.findall(
+            "./marker[@siteID='sba']/datatypes/type")
+            if item.get("typename") == "Radar 449MHz Weber Wuertz Temp"
+            and re.fullmatch(r"[0-9]{1,5}", item.get("typeID", ""))), None)
+        checks["catalog"] = f"product-{product}" if product else "no-match"
+        if product and product != "58":
+            for name, base in (("noaa-viewer", RASS_VIEWER), ("noaa-viewer-www", mirror)):
+                yield f"{name}-{product}", base.replace("DataTypeID=58", f"DataTypeID={product}")
+    except (ValueError, ET.ParseError, OSError, HTTPException) as exc:
+        checks["catalog"] = rass_failure(exc)
+    yield "noaa-viewer-www", mirror
 
-    # Shortly after UTC midnight the last usable profile can be on yesterday's page.
+
+def load_rass_with_fallback(now_utc: Optional[datetime] = None, checks: Optional[Dict] = None
+                            ) -> Tuple[str, Optional[str], List[Tuple[int, float]], str]:
+    now_utc = now_utc or datetime.now(timezone.utc)
+    checks = checks if checks is not None else {}
     days = [now_utc.date()]
     oldest_day = (now_utc - RASS_MAX_AGE).date()
     if oldest_day != days[0]:
         days.append(oldest_day)
-    for day in days:
+
+    best = None
+    best_time = None
+    if RASS_TEXT_PATH.exists():
         try:
-            page = fetch_feed_text(RASS_VIEWER + day.isoformat())
-            raw, stamp, points = viewer_rass_profile(page, day.isoformat(), now_utc)
-            return use_live(f"sba-{stamp}.01t", raw, stamp, points, "noaa-viewer")
-        except Exception as exc:
-            errors.append(f"viewer {day}: {exc}")
+            stamp, points = parse_rass(RASS_TEXT_PATH.read_text())
+            observed = parse_iso_utc(stamp)
+            if observed and observed <= now_utc:
+                best = RASS_TEXT_PATH.name, stamp, points, "cached", None
+                best_time = observed
+        except (ValueError, RuntimeError, OSError) as exc:
+            checks["cache"] = rass_failure(exc)
 
-    logging.warning("RASS live feeds unavailable: %s", " | ".join(errors))
-    if cached:
-        return cached
+    for source, viewer in rass_sources(checks):
+        for day in days:
+            key = f"{source}/{day}"
+            try:
+                if viewer:
+                    page = fetch_feed_text(viewer + day.isoformat(), timeout=RASS_TIMEOUT)
+                    raw, stamp, points = viewer_rass_profile(page, day.isoformat(), now_utc)
+                    filename = f"sba-{stamp}.01t"
+                else:
+                    filename, raw, stamp, points = directory_profile(day, now_utc)
+            except (ValueError, RuntimeError, OSError, HTTPException) as exc:
+                checks[key] = rass_failure(exc)
+                continue
 
-    try:
-        fallback_name, fallback_time, fallback_points, fallback_source = load_rass_from_history_fallback()
-        return fallback_name, fallback_time, fallback_points, fallback_source
-    except Exception as exc:
-        errors.append(f"history-fallback: {exc}")
+            observed = parse_iso_utc(stamp)
+            if best_time is not None and observed < best_time:
+                checks[key] = "behind"
+                break
+            if best is None or best_time != observed or best[3] == "cached":
+                best = filename, stamp, points, source, raw
+                best_time = observed
+            if now_utc - observed <= RASS_PROBE_AGE:
+                checks[key] = "current"
+                RASS_TEXT_PATH.write_text(raw)
+                return filename, stamp, points, source
+            checks[key] = "delayed"
+            break  # Yesterday cannot beat a valid reading from today.
 
-    detail = " | ".join(errors[-4:]) if errors else "unknown"
-    raise RuntimeError("Unable to load RASS data (%s)" % detail)
+    logging.warning("RASS delayed or unavailable: %s", checks)
+    if best_time is None or now_utc - best_time > RASS_PROBE_AGE:
+        try:
+            previous = load_rass_from_history_fallback(now_utc)
+            observed = parse_iso_utc(previous[1])
+            if observed and (best_time is None or observed > best_time):
+                return previous
+        except (ValueError, RuntimeError, OSError) as exc:
+            checks["history"] = rass_failure(exc)
+    if best:
+        if best[4] is not None:
+            RASS_TEXT_PATH.write_text(best[4])
+        return best[:4]
+    # An empty RASS cache on a cold start must not stop the surface stations.
+    return "", None, [], "unavailable"
 
 
 def madis_station_url(station_id: str) -> str:
@@ -674,6 +706,48 @@ def fetch_station_mesowest(station_id: str, now_utc: Optional[datetime] = None) 
         return row
     except Exception as exc:
         logging.warning("MesoWest %s HTTPS feed failed: %s", station_id, exc)
+        return blank_station_row(station_id)
+
+
+def fetch_station_backup(station_id: str, now_utc: Optional[datetime] = None) -> Dict:
+    row = fetch_station_mesowest(station_id, now_utc)
+    if row.get("temp_c") is not None:
+        return row
+
+    url = f"{NWS_BASE}{station_id}/observations/latest"
+    try:
+        data = json.loads(fetch_feed_text(url, timeout=8))["properties"]
+        if data.get("stationId") != station_id or data.get("station") != NWS_BASE + station_id:
+            raise ValueError("unexpected NWS station")
+        stamp = data["timestamp"]
+        observed = parse_iso_utc(stamp)
+        if not stamp.endswith(("Z", "+00:00")) or not fresh_station_time(observed, now_utc or datetime.now(timezone.utc)):
+            raise ValueError("no recent UTC observation")
+
+        def measurement(key, unit, low, high):
+            item = data.get(key)
+            if not isinstance(item, dict) or item.get("qualityControl") != "V" or item.get("unitCode") != unit:
+                return None
+            return bounded_float(str(item.get("value")), low, high)
+
+        temp = measurement("temperature", "wmoUnit:degC", -100, 60)
+        if temp is None:
+            raise ValueError("no valid NWS temperature")
+        dew = measurement("dewpoint", "wmoUnit:degC", -100, temp)
+        row = blank_station_row(station_id)
+        row.update(elev_m=MESOWEST_ELEV_M[station_id], temp_c=temp, dew_c=dew,
+                   temp_ob_time=observed.strftime("%Y-%m-%dT%H:%M"), provider=f"NWS ({station_id}; HTTPS)",
+                   temp_source={"service": "NWS", "station_id": station_id, "url": url, "transport": "https"})
+        row["wind_dir"] = measurement("windDirection", "wmoUnit:degree_(angle)", 0, 360)
+        for key, field in (("windSpeed", "wind_spd_mps"), ("windGust", "wind_gust_mps")):
+            value = measurement(key, "wmoUnit:km_h-1", 0, 450)
+            if value is not None:
+                row[field] = value / 3.6
+        if any(row[k] is not None for k in ("wind_dir", "wind_spd_mps", "wind_gust_mps")):
+            row["wind_ob_time"] = row["temp_ob_time"]
+        return row
+    except Exception as exc:
+        logging.warning("NWS %s feed failed: %s", station_id, exc)
         return blank_station_row(station_id)
 
 
@@ -1033,9 +1107,10 @@ def snapshot_to_rass_points(snapshot: Dict) -> List[Tuple[int, float]]:
         try:
             alt = int(round(float(alt_raw)))
             temp = float(temp_raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
-        points.append((alt, temp))
+        if 0 <= alt <= 20000 and -100 <= temp <= 70:
+            points.append((alt, temp))
     points.sort(key=lambda x: x[0])
     source_label = None
     if isinstance(rass, dict):
@@ -1045,27 +1120,28 @@ def snapshot_to_rass_points(snapshot: Dict) -> List[Tuple[int, float]]:
     return filter_implausible_lowest_rass_gate(points, source_label=source_label)
 
 
-def load_rass_from_history_fallback() -> Tuple[str, Optional[str], List[Tuple[int, float]], str]:
+def load_rass_from_history_fallback(now_utc: datetime):
     history, source = load_station_history()
-    if not history:
-        raise RuntimeError("no station history snapshots available")
-
+    best_time = None
+    best = None
     for snapshot in reversed(history):
-        points = snapshot_to_rass_points(snapshot)
-        if len(points) < 2:
+        rass = snapshot.get("rass")
+        if not isinstance(rass, dict):
             continue
-
-        rass = snapshot.get("rass") if isinstance(snapshot.get("rass"), dict) else {}
-        fallback_name = str(rass.get("file") or "history_rass")
-
-        ob_time_raw = rass.get("ob_time_utc")
-        if not isinstance(ob_time_raw, str):
-            ob_time_raw = snapshot.get("run_at")
-        fallback_time = ob_time_raw if isinstance(ob_time_raw, str) else None
-
-        return fallback_name, fallback_time, points, f"{source}-history"
-
-    raise RuntimeError("no snapshots contain usable RASS data")
+        # A recently published snapshot can contain a much older observation.
+        stamp = rass.get("ob_time_utc")
+        if not isinstance(stamp, str) or not rass_is_available(stamp, now_utc):
+            continue
+        observed = parse_iso_utc(stamp)
+        if best_time is not None and observed <= best_time:
+            continue
+        points = snapshot_to_rass_points(snapshot)
+        if len(points) >= 2:
+            best_time = observed
+            best = str(rass.get("file") or "history_rass"), stamp, points, f"{source}-history"
+    if best is None:
+        raise RuntimeError("no recent RASS observations in history")
+    return best
 
 
 def build_snapshot_svgs(snapshot: Dict) -> Optional[Tuple[str, str]]:
@@ -1074,9 +1150,6 @@ def build_snapshot_svgs(snapshot: Dict) -> Optional[Tuple[str, str]]:
         return None
 
     rass_points = snapshot_to_rass_points(snapshot)
-    if len(rass_points) < 2:
-        return None
-
     stations = snapshot_to_station_rows(snapshot)
     if not stations:
         return None
@@ -1090,7 +1163,7 @@ def build_snapshot_svgs(snapshot: Dict) -> Optional[Tuple[str, str]]:
 
     rass_obj = snapshot.get("rass") if isinstance(snapshot.get("rass"), dict) else {}
     rass_time_utc = rass_obj.get("ob_time_utc") if isinstance(rass_obj.get("ob_time_utc"), str) else None
-    rass_available = rass_is_available(rass_time_utc, run_at)
+    rass_available = len(rass_points) >= 2 and rass_is_available(rass_time_utc, run_at)
     rass_label = utc_iso_to_local_hhmm(rass_time_utc) or "missing"
     if not rass_available:
         rass_label = "UNAVAILABLE"
@@ -1160,8 +1233,13 @@ def apply_last_good_fallback(current_row: Dict, cached_row: Dict, now_utc: datet
     temp_cache_ok = within_grace(cached_row.get("temp_ob_time"), now_utc)
     wind_cache_ok = within_grace(cached_row.get("wind_ob_time"), now_utc)
 
-    if merged.get("temp_c") is None and temp_cache_ok and cached_row.get("temp_c") is not None:
+    cached_time = parse_iso_utc(cached_row.get("temp_ob_time"))
+    current_time = parse_iso_utc(merged.get("temp_ob_time"))
+    if (cached_row.get("temp_c") is not None and temp_cache_ok
+            and (merged.get("temp_c") is None or (current_time and cached_time > current_time))):
+        merged["temp_cached"] = True
         merged["temp_c"] = cached_row["temp_c"]
+        merged["dew_c"] = cached_row.get("dew_c")
         merged["temp_ob_time"] = cached_row.get("temp_ob_time")
         merged["provider"] = cached_row.get("provider")
         merged["temp_source"] = cached_row.get("temp_source")
@@ -1216,8 +1294,40 @@ def station_payload(row: Dict) -> Dict:
     }
 
 
-def write_station_state(stations: List[Dict], now_utc: datetime) -> None:
+def feed_health(stations, now_utc, rass_time, rass_source, checks):
+    observed = parse_iso_utc(rass_time)
+    age = (now_utc - observed) if observed else None
+    if not rass_is_available(rass_time, now_utc):
+        status = "unavailable"
+    elif age > RASS_PROBE_AGE:
+        status = "delayed"
+    elif rass_source == "live":
+        status = "primary"
+    elif rass_source.startswith("noaa-viewer"):
+        status = "fallback"
+    else:
+        status = "cached"
+    rass = {"status": status, "source": rass_source, "ob_time_utc": rass_time,
+            "age_minutes": round(age.total_seconds() / 60, 1) if age is not None else None,
+            "checks": checks}
+    surface = {}
+    for row in stations:
+        service = (row.get("temp_source") or {}).get("service")
+        if not row.get("recent") or row.get("temp_c") is None or row.get("elev_m") is None:
+            condition = "unavailable"
+        elif row.get("temp_cached"):
+            condition = "cached"
+        else:
+            condition = "primary" if service == "MADIS" else "fallback"
+        surface[row["id"]] = {"status": condition, "source": service, "ob_time_utc": row.get("temp_ob_time")}
+    problems = [key for key, feed in {"rass": rass, **surface}.items()
+                if feed["status"] not in ("primary", "fallback")]
+    return {"rass": rass, "stations": surface, "problems": problems}
+
+
+def write_station_state(stations: List[Dict], now_utc: datetime, health: Dict) -> None:
     state = {
+        "feeds": health,
         "generated_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "stations": {},
     }
@@ -1897,9 +2007,8 @@ def draw_svg(
 
 
 def main() -> None:
-    filename, rass_time_utc, rass_points, rass_source = load_rass_with_fallback()
-    now_utc = datetime.now(timezone.utc)
-    rass_available = rass_is_available(rass_time_utc, now_utc)
+    checks = {}
+    filename, rass_time_utc, rass_points, rass_source = load_rass_with_fallback(checks=checks)
 
     stations: List[Dict] = []
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -1916,11 +2025,11 @@ def main() -> None:
     for row in stations:
         update_age_and_recency(row, now_utc)
 
-    mesowest_targets = [row["id"] for row in stations if row["id"] in MESOWEST_ELEV_M
-                        and (row.get("temp_c") is None or not row.get("recent"))]
-    if mesowest_targets:
+    backup_targets = [row["id"] for row in stations if row["id"] in MESOWEST_ELEV_M
+                      and (row.get("temp_c") is None or not row.get("recent"))]
+    if backup_targets:
         with ThreadPoolExecutor(max_workers=4) as pool:
-            fallback_rows = {row["id"]: row for row in pool.map(fetch_station_mesowest, mesowest_targets)}
+            fallback_rows = {row["id"]: row for row in pool.map(fetch_station_backup, backup_targets)}
         stations = [merge_station_if_needed(row, fallback_rows[row["id"]])
                     if row["id"] in fallback_rows else row for row in stations]
 
@@ -1951,7 +2060,8 @@ def main() -> None:
     stations_recent = [r for r in stations if r.get("recent") and r.get("temp_c") is not None and r.get("elev_m") is not None]
 
     rass_label = utc_iso_to_local_hhmm(rass_time_utc) or "missing"
-    if rass_source not in ("live", "noaa-viewer") and rass_label != "missing":
+    rass_available = bool(rass_points) and rass_is_available(rass_time_utc, now_utc)
+    if rass_source != "live" and not rass_source.startswith("noaa-viewer") and rass_label != "missing":
         rass_label = f"{rass_label} fallback"
     if not rass_available:
         rass_label = "UNAVAILABLE"
@@ -2013,7 +2123,9 @@ def main() -> None:
         )
 
     CSV_PATH.write_text("\n".join(csv_lines) + "\n")
-    write_station_state(stations, now_utc)
+    health = feed_health(stations, now_utc, rass_time_utc, rass_source, checks)
+    print("feed_health=" + json.dumps(health, sort_keys=True))
+    write_station_state(stations, now_utc, health)
     write_station_history(
         stations,
         now_utc,

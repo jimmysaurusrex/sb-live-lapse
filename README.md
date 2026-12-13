@@ -10,26 +10,43 @@ The DigitalOcean deployment assets live under [`deploy/digitalocean/`](deploy/di
 
 The new droplet workflow is intentionally conservative by default. Manual droplet deploys work once you add the droplet secrets, and automatic deploys on push only start after you set the repository variable `DO_DEPLOY_ENABLED=true`.
 
+## Feed health
+
+Each five-minute refresh reports the selected source, status and observation
+time in `station_state.json` under `feeds`. The droplet also publishes this
+summary at [healthz.json](https://sb-live-lapse.com/healthz.json). Check
+`published_at` first because the file only changes on a successful publish.
+The `healthy` flag is true when all eight temperature feeds are current, including
+successful live fallbacks. `feeds.problems` lists delayed, cached or unavailable
+feeds. `feeds.rass.checks` records the NOAA routes tried and their outcomes.
+
 ## Santa Barbara RASS
 
 If NOAA's [hourly download directory](https://downloads.psl.noaa.gov/psd2/data/realtime/Radar449/WwTemp/sba/)
-has no usable recent profile, the refresh reads the [NOAA viewer](https://psl.noaa.gov/data/obs/datadisplay/ViewDataType.php?DataTypeID=58&SiteID=sba&DataSourceID=%25)
+fails, contains invalid reports, or falls more than 90 minutes behind, the refresh
+reads the [NOAA viewer](https://psl.noaa.gov/data/obs/datadisplay/ViewDataType.php?DataTypeID=58&SiteID=sba&DataSourceID=%25)
 for the same SBA 449 MHz temperature data. The viewer groups profiles by UTC
 day. The refresh also checks yesterday when the six-hour window spans midnight
 and today has no usable profile. It caches only the selected observation.
 
-Check the latest snapshot in `station_history.json` for `rass.source`
-(`live` for the directory, `noaa-viewer` for the viewer, or a cache/history
-source) and `rass.ob_time_utc`. The chart hides profiles older than six hours
-even when the site itself is publishing successfully.
+If both routes fail or lag, the refresh checks NOAA's SBA product catalog
+for a changed numeric ID for the 449 MHz Weber Wuertz temperature product
+and tries the alternate NOAA viewer hostname. Both viewers can share outages.
+Only completed SBA RASS reports with valid temperature levels qualify.
+The refresh keeps the newest usable reading, including local cache and
+timestamped history. The chart hides profiles older than six hours and
+continues publishing surface stations even if there is no RASS history.
 
 ## Station feeds
 
 MADIS is the primary feed for all seven stations. If it has no usable recent
 temperature for La Cumbre, VOR, AntFarm, Montecito, SM Pass, Parma, or Airport, the refresh
 uses the station's public [MesoWest observation table](https://mesowest.utah.edu/cgi-bin/droman/meso_table_mesodyn.cgi?stn=SE068&unit=1&time=GMT&past=0&order=1)
-over certificate-verified HTTPS. This fallback needs no API key. All current
-stations use MADIS with MesoWest fallback; none query findU.
+over certificate-verified HTTPS. If MesoWest also fails, the refresh tries
+the [NWS latest observation](https://api.weather.gov/stations/KSBA/observations/latest)
+for that same station. It requires matching station identifiers, UTC time
+within the last hour, Celsius temperature and a `V` quality flag. Wind speeds
+in km/h are converted to m/s. Some stations lack verified NWS temperatures.
 
 On September 19, 2026, MADIS returned empty mesonets for the five RAWS/SCE
 stations above. The NWS observation API was also stuck at 12:06–12:50 UTC,
@@ -72,7 +89,7 @@ from the current station cache, and older history keeps its original station
 identity and elevation when charts are rebuilt. The legacy CWOP parser and
 metadata remain available for historical compatibility and regression checks.
 
-If both feeds fail, last-good readings for the same station can be retained for
+If all three feeds fail, last-good readings for the same station can be retained for
 up to 90 minutes; only observations aged 0–60 minutes are plotted as recent.
 `provider` and `temp_source` retain the original service, station ID, HTTPS URL,
 and observation time through the cache.
