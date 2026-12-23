@@ -83,7 +83,8 @@ jobs:
           STATE_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${REPO_NAME}/station_state.json"
           HISTORY_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${REPO_NAME}/station_history.json"
           MADIS_URL="https://madis-data.ncep.noaa.gov/madisPublic/cgi-bin/madisXmlPublicDir?time=0&minbck=-59&minfwd=0&recwin=3&timefilter=0&dfltrsel=3&stasel=1&stanam=SE068&pvdrsel=0&varsel=2&qctype=0&qcsel=1&xml=1&csvmiss=0"
-          MESOWEST_783SE_URL="https://mesowest.utah.edu/cgi-bin/droman/meso_table_mesodyn.cgi?stn=783SE&unit=1&time=GMT&past=0&order=1"
+          NWS_783SE_URL="https://api.weather.gov/stations/783SE/observations/latest"
+          IEM_MPWC1_URL="https://mesonet.agron.iastate.edu/json/current.py?station=MPWC1&network=CA_DCP"
           MADIS_783SE_URL="https://madis-data.ncep.noaa.gov/madisPublic/cgi-bin/madisXmlPublicDir?time=0&minbck=-59&minfwd=0&recwin=3&timefilter=0&dfltrsel=3&stasel=1&stanam=783SE&pvdrsel=0&varsel=2&qctype=0&qcsel=1&xml=1&csvmiss=0"
 
           probe_get() {
@@ -116,7 +117,8 @@ jobs:
 
           probe_get "rass_root" "https://downloads.psl.noaa.gov/psd2/data/realtime/Radar449/WwTemp/sba/"
           probe_get "madis_se068" "${MADIS_URL}"
-          probe_get "mesowest_783se" "${MESOWEST_783SE_URL}"
+          probe_get "nws_783se" "${NWS_783SE_URL}"
+          probe_get "iem_mpwc1" "${IEM_MPWC1_URL}"
           probe_get "madis_783se" "${MADIS_783SE_URL}"
           probe_get "deployed_state" "${STATE_URL}"
           probe_get "deployed_history" "${HISTORY_URL}"
@@ -132,10 +134,16 @@ jobs:
               text = madis_body.read_text(errors="ignore")
               checks.append(f"madis_has_record={'<record' in text}")
 
-          mesowest_body = Path("diagnostics/mesowest_783se.body")
-          if mesowest_body.exists():
-              text = mesowest_body.read_text(errors="ignore")
-              checks.append(f"mesowest_has_listing={'Tabular Listing' in text}")
+          for name in ("nws_783se", "iem_mpwc1"):
+              body = Path(f"diagnostics/{name}.body")
+              if body.exists():
+                  try:
+                      payload = json.loads(body.read_text())
+                      props = payload.get("properties", {}) if name.startswith("nws") else payload.get("last_ob", {})
+                      stamp = props.get("timestamp") or props.get("utc_valid")
+                      checks.append(f"{name}_observation={stamp}")
+                  except Exception as exc:
+                      checks.append(f"{name}_json_error={exc}")
 
           for name in ("deployed_state", "deployed_history"):
               body = Path(f"diagnostics/{name}.body")
