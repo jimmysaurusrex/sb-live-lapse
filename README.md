@@ -39,14 +39,36 @@ continues publishing surface stations even if there is no RASS history.
 
 ## Station feeds
 
-MADIS is the primary feed for all seven stations. If it has no usable recent
-temperature for La Cumbre, VOR, AntFarm, Montecito, SM Pass, Parma, or Airport, the refresh
-uses the station's public [MesoWest observation table](https://mesowest.utah.edu/cgi-bin/droman/meso_table_mesodyn.cgi?stn=SE068&unit=1&time=GMT&past=0&order=1)
-over certificate-verified HTTPS. If MesoWest also fails, the refresh tries
-the [NWS latest observation](https://api.weather.gov/stations/KSBA/observations/latest)
-for that same station. It requires matching station identifiers, UTC time
+MADIS remains primary for all seven stations. Until the [MesoWest sunset](https://mesowest.utah.edu/notice.html)
+(December 31, 2026, before midnight UTC), the refresh still tries the existing
+MesoWest observation tables on a MADIS miss. Starting January 1 UTC, it skips
+those tables entirely, including if they remain accessible but frozen.
+
+After a miss, the refresh tries the [NWS latest observation](https://api.weather.gov/stations/KSBA/observations/latest)
+for that exact station. It requires matching station identifiers, UTC time
 within the last hour, Celsius temperature and a `V` quality flag. Wind speeds
-in km/h are converted to m/s. Some stations lack verified NWS temperatures.
+in km/h are converted to m/s.
+
+For Montecito (`MTIC1`) and San Marcos Pass (`MPWC1`), the free [Iowa
+Environmental Mesonet](https://mesonet.agron.iastate.edu/api/) current-observation
+service also provides the exact stations in `CA_DCP`. For the airport (`KSBA`),
+IEM provides `SBA` in `CA_ASOS`. Both NWS and IEM are tried on these three
+stations when the earlier sources miss; the newest valid actual observation
+wins (NWS wins a timestamp tie). IEM readings require exact source station and
+network, a UTC timestamp within 60 minutes, and finite, bounded measurements
+with explicit Fahrenheit and knot field names; no inferred or forecast
+observations are substituted. IEM does not expose NWS's per-value quality flag
+on this endpoint; gust, dew point or wind values may be missing, and the
+existing last-good cache policy remains in effect.
+
+The four Edison stations (783SE, SE068, SE234, 421SE) are covered by MADIS and
+NWS but not these IEM networks. **Those two NOAA services can share an upstream
+distribution outage**, so this migration does not establish a fully independent
+Edison fallback. Do not silently substitute a nearby station or charge for
+access. If adding Synoptic's authenticated API, confirm station coverage, cost,
+terms for the public chart and downloadable JSON, and keep the token out of
+public provenance, logs and state/history. The free interactive Viewer is not
+an unattended API license; see [Synoptic's transition notice](https://synopticdata.com/mesowest-users/).
 
 On September 19, 2026, MADIS returned empty mesonets for the five RAWS/SCE
 stations above. The NWS observation API was also stuck at 12:06–12:50 UTC,
@@ -67,8 +89,9 @@ are recorded in state/history and survive the last-good cache.
 Malformed, stale, empty, or unavailable sources are logged and isolated to that
 station. Regression fixtures in `tests/fixtures/` contain the header and first
 three observations captured from each fallback station on September 19.
-Maintenance note: [MesoWest](https://mesowest.utah.edu/) announces a December 31,
-2026 sunset; migrate this fallback before then.
+The MesoWest parser and its regression fixtures are retained for the
+pre-sunset period and historical compatibility; the network request stops
+at the UTC cutoff.
 
 ### La Cumbre
 
@@ -94,4 +117,16 @@ up to 90 minutes; only observations aged 0–60 minutes are plotted as recent.
 `provider` and `temp_source` retain the original service, station ID, HTTPS URL,
 and observation time through the cache.
 
+On December 23, 2026, the published droplet history contained 575 five-minute
+snapshots spanning roughly 48 hours. Of 4,025 station-snapshot entries, 574
+used live MesoWest and another 154 had cached MesoWest provenance (18.1%
+combined; these are repeated snapshots, not distinct observations). The
+replacement was checked against live NWS and IEM data: NWS supplied valid
+current temperatures for the four Edison stations and IEM supplied the two
+RAWS stations and the airport. These are point-in-time results, not proof of
+future uptime.
+
 Run the feed regression checks with `python3 -m unittest discover -s tests -v`.
+The post-sunset end-to-end test forces MADIS to return no observations,
+verifies MesoWest is never called, checks all seven source identities in the
+published JSON, and verifies seven stations appear in both chart layouts.

@@ -41,6 +41,14 @@ MADIS_BASE = "https://madis-data.ncep.noaa.gov/madisPublic/cgi-bin/madisXmlPubli
 CWOP_XML_BASE = "https://www.findu.com/cgi-bin/wxxml.cgi"
 MESOWEST_BASE = "https://mesowest.utah.edu/cgi-bin/droman/meso_table_mesodyn.cgi"
 NWS_BASE = "https://api.weather.gov/stations/"
+IEM_BASE = "https://mesonet.agron.iastate.edu/json/current.py"
+# The legacy tables will stop serving current data before midnight UTC.
+MESOWEST_SUNSET = datetime(2027, 1, 1, tzinfo=timezone.utc)
+# Exact station identities, not nearby substitutes. CA_DCP is the GOES/RAWS
+# network; CA_ASOS uses the three-letter domestic code for the SBA airport.
+IEM_STATIONS = {"MTIC1": ("MTIC1", "CA_DCP"),
+                "MPWC1": ("MPWC1", "CA_DCP"),
+                "KSBA": ("SBA", "CA_ASOS")}
 # Station elevations retained when MADIS is empty. MesoWest observation
 # tables omit elevation; 783SE is listed at 3811 ft (see README).
 MESOWEST_ELEV_M = {
@@ -116,7 +124,12 @@ class FeedRedirectHandler(urllib.request.HTTPRedirectHandler):
 def fetch_feed_text(url: str, timeout: int = 25) -> str:
     if urllib.parse.urlsplit(url).scheme != "https":
         raise ValueError("weather feeds require HTTPS")
-    req = urllib.request.Request(url, headers={"User-Agent": HTTP_USER_AGENT})
+    headers = {"User-Agent": HTTP_USER_AGENT}
+    if url.startswith(NWS_BASE):
+        headers["Accept"] = "application/geo+json"
+    elif url.startswith(IEM_BASE + "?"):
+        headers["Accept"] = "application/json"
+    req = urllib.request.Request(url, headers=headers)
     # The default HTTPS handler verifies both the certificate and hostname.
     opener = urllib.request.build_opener(FeedRedirectHandler())
     with opener.open(req, timeout=timeout) as response:
@@ -709,11 +722,7 @@ def fetch_station_mesowest(station_id: str, now_utc: Optional[datetime] = None) 
         return blank_station_row(station_id)
 
 
-def fetch_station_backup(station_id: str, now_utc: Optional[datetime] = None) -> Dict:
-    row = fetch_station_mesowest(station_id, now_utc)
-    if row.get("temp_c") is not None:
-        return row
-
+def fetch_station_nws(station_id: str, now_utc: Optional[datetime] = None) -> Dict:
     url = f"{NWS_BASE}{station_id}/observations/latest"
     try:
         data = json.loads(fetch_feed_text(url, timeout=8))["properties"]
@@ -749,6 +758,89 @@ def fetch_station_backup(station_id: str, now_utc: Optional[datetime] = None) ->
     except Exception as exc:
         logging.warning("NWS %s feed failed: %s", station_id, exc)
         return blank_station_row(station_id)
+
+
+def iem_station_url(station_id: str) -> str:
+    source_id, network = IEM_STATIONS[station_id]
+    return IEM_BASE + "?" + urllib.parse.urlencode({"station": source_id, "network": network})
+
+
+def parse_station_iem(station_id: str, raw: str, now_utc: Optional[datetime] = None) -> Dict:
+    now_utc = now_utc or datetime.now(timezone.utc)
+    source_id, network = IEM_STATIONS[station_id]
+    data = json.loads(raw)
+    if not isinstance(data, dict) or data.get("id") != source_id or data.get("network") != network:
+        raise ValueError("unexpected IEM station or network")
+    obs = data.get("last_ob")
+    if not isinstance(obs, dict):
+        raise ValueError("missing IEM observation")
+    stamp = obs.get("utc_valid")
+    observed = parse_iso_utc(stamp) if isinstance(stamp, str) else None
+    if not isinstance(stamp, str) or not stamp.endswith(("Z", "+00:00")) or not fresh_station_time(observed, now_utc):
+        raise ValueError("no recent UTC IEM observation")
+    # IEM names include units explicitly. Reject strings, booleans, missing
+    # values and nonfinite or physically implausible readings.
+    def value(key, low, high):
+        v = obs.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        return bounded_float(str(v), low, high)
+
+    temp_f = value("airtemp[F]", -148, 140)
+    if temp_f is None:
+        raise ValueError("no usable IEM air temperature")
+    dew_f = value("dewpointtemp[F]", -148, temp_f)
+    row = blank_station_row(station_id)
+    row.update(elev_m=MESOWEST_ELEV_M[station_id],
+               temp_c=(temp_f - 32) * 5 / 9,
+               dew_c=(dew_f - 32) * 5 / 9 if dew_f is not None else None,
+               temp_ob_time=observed.strftime("%Y-%m-%dT%H:%M"),
+               provider=f"IEM-{network} ({source_id}; HTTPS)",
+               temp_source={"service": "IEM", "station_id": source_id,
+                            "network": network, "url": iem_station_url(station_id),
+                            "transport": "https"})
+    row["wind_dir"] = value("winddirection[deg]", 0, 360)
+    for key, field in (("windspeed[kt]", "wind_spd_mps"), ("windgust[kt]", "wind_gust_mps")):
+        speed = value(key, 0, 125 * KTS_PER_MPS)
+        if speed is not None:
+            row[field] = speed / KTS_PER_MPS
+    if any(row[k] is not None for k in ("wind_dir", "wind_spd_mps", "wind_gust_mps")):
+        row["wind_ob_time"] = row["temp_ob_time"]
+    return row
+
+
+def fetch_station_iem(station_id: str, now_utc: Optional[datetime] = None) -> Dict:
+    if station_id not in IEM_STATIONS:
+        return blank_station_row(station_id)
+    try:
+        return parse_station_iem(station_id, fetch_feed_text(iem_station_url(station_id), timeout=8), now_utc)
+    except Exception as exc:
+        logging.warning("IEM %s feed failed: %s", station_id, exc)
+        return blank_station_row(station_id)
+
+
+def fetch_station_backup(station_id: str, now_utc: Optional[datetime] = None) -> Dict:
+    # Preserve the working fallback before sunset. After it, do not make
+    # repeated requests to a retired web service (or trust its frozen tables).
+    before_sunset = (now_utc or datetime.now(timezone.utc)) < MESOWEST_SUNSET
+    if before_sunset:
+        row = fetch_station_mesowest(station_id, now_utc)
+        if row.get("temp_c") is not None:
+            return row
+
+    nws = fetch_station_nws(station_id, now_utc)
+    if station_id not in IEM_STATIONS:
+        return nws
+    # RAWS and airport have a second, free feed. Choose the newest actual
+    # observation, retaining the NWS quality-controlled report on equal times.
+    iem = fetch_station_iem(station_id, now_utc)
+    iem_time = parse_iso_utc(iem.get("temp_ob_time"))
+    nws_time = parse_iso_utc(nws.get("temp_ob_time"))
+    if iem.get("temp_c") is not None and iem_time and (
+        nws.get("temp_c") is None or not nws_time or iem_time > nws_time
+    ):
+        return iem
+    return nws
 
 
 def fetch_station_cwop(station_id: str, now_utc: Optional[datetime] = None) -> Dict:

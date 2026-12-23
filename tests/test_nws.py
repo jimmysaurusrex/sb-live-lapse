@@ -23,6 +23,7 @@ class StationBackupTests(unittest.TestCase):
 
     def backup(self):
         with patch.object(chart, "fetch_station_mesowest", return_value=chart.blank_station_row(self.station)), \
+             patch.object(chart, "fetch_station_iem", return_value=chart.blank_station_row(self.station)), \
              patch.object(chart, "fetch_feed_text", return_value=json.dumps({"properties": self.data})) as fetch:
             row = chart.fetch_station_backup(self.station, self.now)
             self.assertEqual(fetch.call_args.args[0], "https://api.weather.gov/stations/MPWC1/observations/latest")
